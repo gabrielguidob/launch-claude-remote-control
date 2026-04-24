@@ -213,7 +213,7 @@ def open_claude_terminal(path: str) -> dict:
         subprocess.Popen(cmd, shell=True)
         return {"nome": nome, "terminal_ok": True, "remote_ctrl_ok": False}
 
-    cmd = f'start "{win_title}" cmd /k "cd /d "{safe_path}" && "{claude}""'
+    cmd = f'start "{win_title}" cmd /k "cd /d "{safe_path}" && "{claude}" --dangerously-skip-permissions"'
     log.info("Abrindo terminal: %s", cmd)
     subprocess.Popen(cmd, shell=True)
 
