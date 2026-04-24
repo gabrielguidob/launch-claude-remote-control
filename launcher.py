@@ -228,9 +228,16 @@ def open_claude_terminal(path: str) -> dict:
     )
     time.sleep(config.CLAUDE_STARTUP_WAIT)
 
+    # Renomeia a sessao antes de expor via remote-control
+    session_name = config.SESSION_NAME_PATTERN.format(
+        server=config.SERVER_NAME, project=nome
+    )
+    send_text_to_console(hwnd, f"/rename {session_name}")
+    time.sleep(1)  # aguarda o rename ser processado
+
     rc_ok = send_text_to_console(hwnd, "/remote-control")
     if rc_ok:
-        log.info("/remote-control injetado via WriteConsoleInput para '%s'", nome)
+        log.info("Sessao '%s' exposta via /remote-control", session_name)
     else:
         log.warning("Falha ao injetar /remote-control para '%s'", nome)
 

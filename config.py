@@ -23,3 +23,7 @@ CLAUDE_CMD = r"C:\Users\Salud\AppData\Roaming\npm\claude.cmd"
 
 # Segundos de espera para o Claude inicializar antes de enviar /remote-control
 CLAUDE_STARTUP_WAIT = 10
+
+# Padrao de nome da sessao remote-control — aparece no Claude desktop/mobile
+# Variaveis disponiveis: {server} = SERVER_NAME, {project} = nome da pasta
+SESSION_NAME_PATTERN = "{server}-{project}"
