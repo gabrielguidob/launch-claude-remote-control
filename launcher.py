@@ -9,6 +9,7 @@ import ctypes.wintypes
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import logging
 from datetime import datetime
@@ -23,10 +24,18 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 
 # ── Logging basico ────────────────────────────────────────────────────────────
+_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launcher.log")
+_handlers = [logging.StreamHandler()]
+try:
+    _handlers.append(logging.FileHandler(_LOG_FILE, encoding="utf-8"))
+except OSError:
+    pass  # sem permissao de escrita — continua so com stdout
+
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.DEBUG,
     format="%(asctime)s  %(levelname)s  %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
+    handlers=_handlers,
 )
 log = logging.getLogger(__name__)
 
@@ -69,23 +78,30 @@ ATTACH_PARENT_PROCESS = ctypes.wintypes.DWORD(-1)
 
 # ── Injecao de texto via WriteConsoleInput ────────────────────────────────────
 
-def send_text_to_console(hwnd: int, text: str) -> bool:
+def send_text_to_console(hwnd: int, pid: int, text: str) -> bool:
     """
-    Injeta texto diretamente no buffer de input do console do processo
-    dono de `hwnd` via WriteConsoleInput.
-    Nao depende de foco de janela.
+    Injeta texto no buffer de input do console via WriteConsoleInput.
+    Recebe o PID diretamente para evitar erros de GetWindowThreadProcessId.
     """
     kernel32 = ctypes.windll.kernel32
     user32   = ctypes.windll.user32
 
-    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    log.debug("send_text_to_console: hwnd=%s pid=%s texto=%r", hwnd, pid, text)
+
+    # Traz a janela para frente para que o processo esteja ativo lendo input
+    fg_ok = user32.SetForegroundWindow(hwnd)
+    log.debug("SetForegroundWindow(%s) => %s (err=%s)", hwnd, fg_ok, kernel32.GetLastError())
+    time.sleep(0.5)
 
     # Desconecta do console atual para poder anexar ao console alvo
-    kernel32.FreeConsole()
+    free_ok = kernel32.FreeConsole()
+    log.debug("FreeConsole => %s", free_ok)
 
     success = False
     try:
-        if not kernel32.AttachConsole(pid):
+        attach_ok = kernel32.AttachConsole(ctypes.wintypes.DWORD(pid))
+        log.debug("AttachConsole(%s) => %s (err=%s)", pid, attach_ok, kernel32.GetLastError())
+        if not attach_ok:
             log.warning("AttachConsole(%s) falhou (err=%s)", pid, kernel32.GetLastError())
             return False
 
@@ -93,15 +109,21 @@ def send_text_to_console(hwnd: int, text: str) -> bool:
             "CONIN$", GENERIC_READ_WRITE, FILE_SHARE_READWRITE,
             None, OPEN_EXISTING, 0, None,
         )
+        log.debug("CreateFileW CONIN$ => handle=%s (err=%s)", handle, kernel32.GetLastError())
         if handle == ctypes.wintypes.HANDLE(-1).value:
             log.warning("CreateFileW CONIN$ falhou (err=%s)", kernel32.GetLastError())
             return False
 
         try:
+            flush_ok = kernel32.FlushConsoleInputBuffer(handle)
+            log.debug("FlushConsoleInputBuffer => %s", flush_ok)
+            time.sleep(0.2)
+
             written = ctypes.wintypes.DWORD(0)
             for char in text + "\r":
                 vk = user32.VkKeyScanW(ord(char)) & 0xFF
                 sc = user32.MapVirtualKeyW(vk, 0) & 0xFF
+                log.debug("  char=%r vk=0x%02X sc=0x%02X", char, vk, sc)
 
                 for key_down in (True, False):
                     rec = _INPUT_RECORD()
@@ -113,15 +135,18 @@ def send_text_to_console(hwnd: int, text: str) -> bool:
                     rec.KeyEvent.UnicodeChar      = char
                     rec.KeyEvent.dwControlKeyState = 0
 
-                    kernel32.WriteConsoleInputW(
+                    w_ok = kernel32.WriteConsoleInputW(
                         handle,
                         ctypes.byref(rec),
                         1,
                         ctypes.byref(written),
                     )
-                    time.sleep(0.01)
+                    if not w_ok:
+                        log.warning("WriteConsoleInputW falhou char=%r err=%s", char, kernel32.GetLastError())
+                    time.sleep(0.05)
 
             success = True
+            log.debug("Injecao de %r concluida com sucesso", text)
         finally:
             kernel32.CloseHandle(handle)
 
@@ -129,7 +154,6 @@ def send_text_to_console(hwnd: int, text: str) -> bool:
         log.error("Erro em send_text_to_console: %s", exc)
     finally:
         kernel32.FreeConsole()
-        # Reconecta ao console do processo pai (terminal do launcher)
         kernel32.AttachConsole(ATTACH_PARENT_PROCESS)
 
     return success
@@ -184,6 +208,19 @@ def _find_window_hwnd(partial: str) -> int:
     return found[0] if found else 0
 
 
+def _find_window_by_pid(pid: int) -> int:
+    found = []
+
+    def cb(hwnd, _):
+        if win32gui.IsWindowVisible(hwnd):
+            _, wpid = win32process.GetWindowThreadProcessId(hwnd)
+            if wpid == pid:
+                found.append(hwnd)
+
+    win32gui.EnumWindows(cb, None)
+    return found[0] if found else 0
+
+
 def wait_for_window(partial: str, timeout: int = 30) -> int:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -194,52 +231,82 @@ def wait_for_window(partial: str, timeout: int = 30) -> int:
     return 0
 
 
+def wait_for_window_by_pid(pid: int, timeout: int = 60) -> int:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        hwnd = _find_window_by_pid(pid)
+        if hwnd:
+            log.debug("Janela encontrada por PID=%s hwnd=%s titulo=%r", pid, hwnd, win32gui.GetWindowText(hwnd))
+            return hwnd
+        time.sleep(0.5)
+    return 0
+
+
 # ── Abertura de terminal + envio de /remote-control ──────────────────────────
 
 def open_claude_terminal(path: str) -> dict:
     """
-    Abre novo CMD com Claude usando o caminho completo definido em CLAUDE_CMD,
-    aguarda CLAUDE_STARTUP_WAIT segundos e injeta /remote-control via
-    WriteConsoleInput (sem depender de foco de janela).
+    Abre novo CMD com Claude usando CREATE_NEW_CONSOLE para capturar o PID
+    real do processo, evitando problemas com GetWindowThreadProcessId.
     """
     nome      = os.path.basename(path.rstrip("\\/"))
-    safe_path = path.replace('"', '\\"')
     win_title = _window_title(nome)
-    claude    = config.CLAUDE_CMD.replace('"', '\\"')
+    claude    = config.CLAUDE_CMD
 
     if config.TERMINAL == "wt":
-        cmd = f'wt new-tab --startingDirectory "{safe_path}" cmd /k "{claude}"'
+        cmd = f'wt new-tab --startingDirectory "{path}" cmd /k "{claude}"'
         log.info("Abrindo WinTerminal: %s", cmd)
         subprocess.Popen(cmd, shell=True)
         return {"nome": nome, "terminal_ok": True, "remote_ctrl_ok": False}
 
-    cmd = f'start "{win_title}" cmd /k "cd /d "{safe_path}" && "{claude}" --dangerously-skip-permissions"'
-    log.info("Abrindo terminal: %s", cmd)
-    subprocess.Popen(cmd, shell=True)
+    # Escreve bat temporario para evitar problemas com aspas aninhadas no cmd /k
+    bat_content = (
+        f'@echo off\r\n'
+        f'title {win_title}\r\n'
+        f'cd /d "{path}"\r\n'
+        f'"{claude}" --dangerously-skip-permissions\r\n'
+    )
+    bat_fd, bat_path = tempfile.mkstemp(suffix=".bat")
+    with os.fdopen(bat_fd, "w", encoding="utf-8-sig") as f:
+        f.write(bat_content)
+    log.info("Bat temporario: %s", bat_path)
 
-    hwnd = wait_for_window(win_title, timeout=30)
+    CREATE_NEW_CONSOLE = 0x00000010
+    log.info("Abrindo terminal para '%s'", nome)
+    proc = subprocess.Popen(
+        ["cmd", "/k", bat_path],
+        creationflags=CREATE_NEW_CONSOLE,
+    )
+    pid = proc.pid
+    log.info("CMD aberto com PID=%s", pid)
+
+    hwnd = wait_for_window_by_pid(pid, timeout=60)
     if not hwnd:
-        log.warning("Janela '%s' nao apareceu no tempo limite", win_title)
+        log.warning("Janela do PID=%s nao apareceu no tempo limite", pid)
         return {"nome": nome, "terminal_ok": True, "remote_ctrl_ok": False}
 
     log.info(
-        "Janela encontrada (hwnd=%s). Aguardando %ds para Claude inicializar...",
-        hwnd, config.CLAUDE_STARTUP_WAIT,
+        "Janela encontrada (hwnd=%s, pid=%s). Aguardando %ds para Claude inicializar...",
+        hwnd, pid, config.CLAUDE_STARTUP_WAIT,
     )
     time.sleep(config.CLAUDE_STARTUP_WAIT)
 
-    # Renomeia a sessao antes de expor via remote-control
     session_name = config.SESSION_NAME_PATTERN.format(
         server=config.SERVER_NAME, project=nome
     )
-    send_text_to_console(hwnd, f"/rename {session_name}")
-    time.sleep(1)  # aguarda o rename ser processado
+    send_text_to_console(hwnd, pid, f"/rename {session_name}")
+    time.sleep(3)
 
-    rc_ok = send_text_to_console(hwnd, "/remote-control")
+    rc_ok = send_text_to_console(hwnd, pid, "/remote-control")
     if rc_ok:
         log.info("Sessao '%s' exposta via /remote-control", session_name)
     else:
         log.warning("Falha ao injetar /remote-control para '%s'", nome)
+
+    try:
+        os.remove(bat_path)
+    except OSError:
+        pass
 
     return {"nome": nome, "terminal_ok": True, "remote_ctrl_ok": rc_ok}
 
