@@ -28,7 +28,24 @@ Como funciona:
 
 ### 1. Copiar o projeto
 
-Copie a pasta `launch-claude-remote-control` para a Área de Trabalho do usuário, ou clone o repositório.
+Servidor novo: clone na Área de Trabalho do usuário.
+
+```bat
+cd %USERPROFILE%\Desktop
+git clone https://github.com/gabrielguidob/launch-claude-remote-control.git
+```
+
+Servidor que **já tem a versão antiga**: o `config.py` local, que ficava fora do git,
+bloqueia o `git pull`. Anote as pastas e o `SERVER_NAME` dele (vão para o `projetos.txt`
+no passo 3) e depois rode:
+
+```bat
+cd %USERPROFILE%\Desktop\launch-claude-remote-control
+ren config.py config.antigo.py
+git pull
+```
+
+Depois de configurar o `projetos.txt` e testar, pode apagar o `config.antigo.py`.
 
 ### 2. Instalar dependências
 
