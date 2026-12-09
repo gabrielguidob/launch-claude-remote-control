@@ -24,12 +24,27 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import config
 
 # ── Logging basico ────────────────────────────────────────────────────────────
-_LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launcher.log")
-_handlers = [logging.StreamHandler()]
+# Grava em logs/launcher.log (rotativo, necessario quando roda via pythonw /
+# Agendador, sem console) e tambem no console quando houver um.
+from logging.handlers import RotatingFileHandler
+
+_LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+_handlers = []
 try:
-    _handlers.append(logging.FileHandler(_LOG_FILE, encoding="utf-8"))
+    os.makedirs(_LOG_DIR, exist_ok=True)
+    _handlers.append(RotatingFileHandler(
+        os.path.join(_LOG_DIR, "launcher.log"),
+        maxBytes=2_000_000, backupCount=3, encoding="utf-8",
+    ))
 except OSError:
-    pass  # sem permissao de escrita — continua so com stdout
+    pass  # sem permissao de escrita — continua so com console
+if sys.stderr is not None:
+    # Console cp1252 nao suporta emojis da mensagem: substitui em vez de quebrar
+    try:
+        sys.stderr.reconfigure(errors="replace")
+    except Exception:
+        pass
+    _handlers.append(logging.StreamHandler())
 
 logging.basicConfig(
     level=logging.DEBUG,
@@ -257,7 +272,7 @@ def open_claude_terminal(path: str) -> dict:
         cmd = f'wt new-tab --startingDirectory "{path}" cmd /k "{claude}"'
         log.info("Abrindo WinTerminal: %s", cmd)
         subprocess.Popen(cmd, shell=True)
-        return {"nome": nome, "terminal_ok": True, "remote_ctrl_ok": False}
+        return {"nome": nome, "terminal_ok": True, "remote_ctrl_ok": False, "hwnd": 0}
 
     # Escreve bat temporario para evitar problemas com aspas aninhadas no cmd /k
     bat_content = (
@@ -283,7 +298,7 @@ def open_claude_terminal(path: str) -> dict:
     hwnd = wait_for_window_by_pid(pid, timeout=60)
     if not hwnd:
         log.warning("Janela do PID=%s nao apareceu no tempo limite", pid)
-        return {"nome": nome, "terminal_ok": True, "remote_ctrl_ok": False}
+        return {"nome": nome, "terminal_ok": True, "remote_ctrl_ok": False, "hwnd": 0}
 
     log.info(
         "Janela encontrada (hwnd=%s, pid=%s). Aguardando %ds para Claude inicializar...",
@@ -308,7 +323,18 @@ def open_claude_terminal(path: str) -> dict:
     except OSError:
         pass
 
-    return {"nome": nome, "terminal_ok": True, "remote_ctrl_ok": rc_ok}
+    return {"nome": nome, "terminal_ok": True, "remote_ctrl_ok": rc_ok, "hwnd": hwnd}
+
+
+SW_MINIMIZE = 6
+
+def minimize_windows(hwnds: list) -> None:
+    for hwnd in hwnds:
+        try:
+            if hwnd and win32gui.IsWindow(hwnd):
+                win32gui.ShowWindow(hwnd, SW_MINIMIZE)
+        except Exception as exc:
+            log.warning("Falha ao minimizar janela %s: %s", hwnd, exc)
 
 
 # ── Telegram ──────────────────────────────────────────────────────────────────
@@ -349,20 +375,23 @@ def main() -> None:
             log.info("[ABRINDO]   %s", nome)
             resultados.append(open_claude_terminal(path))
 
+    # Minimiza os terminais abertos nesta execucao
+    minimize_windows([r["hwnd"] for r in resultados])
+
     # ── Monta mensagem ────────────────────────────────────────────────────────
     linhas = [f"<b>Claude Launcher — {config.SERVER_NAME} — {now}</b>\n"]
 
     for r in resultados:
         if r["remote_ctrl_ok"]:
-            linhas.append(f"Terminal aberto + /remote-control iniciado")
+            linhas.append(f"✅ <b>{r['nome']}</b> — terminal aberto + /remote-control iniciado")
         else:
-            linhas.append(f"Terminal aberto (falha ao enviar /remote-control)")
+            linhas.append(f"⚠️ <b>{r['nome']}</b> — terminal aberto (falha ao enviar /remote-control)")
 
     for nome in ja_ativos:
-        linhas.append(f"Claude ja estava rodando")
+        linhas.append(f"🔵 <b>{nome}</b> — Claude ja estava rodando")
 
     for nome in nao_existe:
-        linhas.append(f"Pasta nao encontrada")
+        linhas.append(f"❌ <b>{nome}</b> — pasta nao encontrada")
 
     rc_ok = sum(1 for r in resultados if r["remote_ctrl_ok"])
     linhas.append(
@@ -372,7 +401,12 @@ def main() -> None:
 
     mensagem = "\n".join(linhas)
     log.info("\n%s", mensagem)
-    send_telegram(mensagem)
+    # O Agendador roda o launcher a cada poucos minutos: so notifica
+    # quando algo foi (re)aberto ou ha pasta faltando, para nao gerar spam.
+    if resultados or nao_existe:
+        send_telegram(mensagem)
+    else:
+        log.info("Todas as sessoes ja ativas — Telegram nao enviado")
     log.info("=== Concluido ===")
 
 

@@ -1,0 +1,10 @@
+# Copie este arquivo para projetos.txt e edite (projetos.txt nao vai para o git).
+# Linhas com # sao comentarios.
+
+# Nome do servidor: prefixo das sessoes (ex: SALUD-LancamentoNFS) e titulo do Telegram.
+# Se omitir, usa o nome do computador.
+SERVIDOR=NOME_DO_SERVIDOR
+
+# Pastas dos projetos, uma por linha (caminho completo):
+C:\Users\Usuario\Desktop\Projeto1
+C:\Users\Usuario\Desktop\Projeto2
